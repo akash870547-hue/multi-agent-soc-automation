@@ -1,3 +1,10 @@
+FROM node:22-alpine AS console-css
+WORKDIR /build
+RUN npm install --no-save --ignore-scripts tailwindcss@3.4.17
+COPY dashboard/admin.html ./admin.html
+RUN printf '@tailwind base;\n@tailwind components;\n@tailwind utilities;\n' > input.css \
+    && ./node_modules/.bin/tailwindcss -i input.css --content admin.html -o console.css --minify
+
 FROM python:3.12-slim
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -10,6 +17,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
     && useradd --create-home --shell /usr/sbin/nologin soc
 
 COPY . .
+COPY --from=console-css /build/console.css /app/dashboard/console.css
 RUN mkdir -p /data && chown -R soc:soc /app /data
 
 USER soc

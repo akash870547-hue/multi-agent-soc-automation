@@ -66,7 +66,6 @@
   body[data-theme="light"] .text-slate-500,body[data-theme="light"] .text-slate-600{color:#64748b!important}
   body[data-theme="light"] input,body[data-theme="light"] select{background:#fff!important;color:#0f172a!important;border-color:#cbd5e1!important}
   body[data-theme="light"] header{background:rgba(255,255,255,.94)!important;border-color:#dbe3ef!important}
-  #authModal{z-index:110}
   @media print{
     body{background:#fff!important}
     body *{visibility:hidden!important}
@@ -77,27 +76,6 @@
 </style>
 </head>
 <body id="publicRoot" class="min-h-screen bg-slate-950 text-slate-100" data-theme="dark">
-<div id="authModal" class="fixed inset-0 hidden items-center justify-center bg-slate-950/75 p-5 backdrop-blur-sm">
-  <div class="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-6 shadow-2xl">
-    <div class="flex items-center justify-between"><div><div class="text-xs font-semibold uppercase tracking-[0.18em] text-sky-400">Console Access</div><h2 class="mt-1 text-xl font-bold">Login / Register</h2></div><button onclick="closeAuth()" class="rounded-lg border border-slate-700 px-3 py-1 text-xs text-slate-400 hover:bg-slate-800">Close</button></div>
-    <div class="mt-5 grid grid-cols-3 rounded-lg border border-slate-800 bg-slate-950 p-1">
-      <button id="authLoginTab" onclick="setAuthMode('login')" class="rounded-md bg-slate-800 px-2 py-2 text-xs font-semibold">Login</button>
-      <button id="authRegisterTab" onclick="setAuthMode('register')" class="rounded-md px-2 py-2 text-xs text-slate-400">Create account</button>
-      <button id="authResetTab" onclick="setAuthMode('reset')" class="rounded-md px-2 py-2 text-xs text-slate-400">Reset password</button>
-    </div>
-    <form id="authForm" class="mt-5 space-y-3" onsubmit="submitAuth(event)">
-      <input id="authUsername" maxlength="40" autocomplete="username" class="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 text-sm" placeholder="Username" required>
-      <input id="authResetToken" maxlength="120" autocomplete="one-time-code" class="hidden w-full rounded-lg border border-slate-700 bg-slate-950 p-3 text-sm" placeholder="One-time reset code">
-      <input id="authPassword" minlength="12" autocomplete="current-password" class="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 text-sm" placeholder="Password" type="password" required>
-      <div id="registerRoleWrap" class="hidden"></div>
-      <div id="authMessage" class="min-h-5 text-xs text-slate-500">Admin and Analyst credentials are supported.</div>
-      <button id="authSubmit" class="w-full rounded-lg bg-sky-500 px-4 py-3 text-sm font-semibold text-slate-950 hover:bg-sky-400">Sign in</button>
-    </form>
-    <div class="mt-4 text-xs text-slate-500">New accounts are Analyst accounts. Password reset requires a one-time reset code issued by an administrator.</div>
-  </div>
-</div>
-
-
 <header class="sticky top-0 z-40 border-b border-slate-800/80 bg-slate-950/90 backdrop-blur-xl">
   <div class="mx-auto flex max-w-7xl items-center justify-between gap-4 px-5 py-4 sm:px-6">
     <a href="#research" class="flex items-center gap-3 no-underline" aria-label="0x8Acure research showcase">
@@ -403,64 +381,7 @@ function unlockPublic(){
 }
 function ensureParticipant(){return true;}
 
-let authMode="login";
-function openAuth(mode="login"){if(!ensureParticipant())return;document.getElementById("authModal").classList.remove("hidden");document.getElementById("authModal").classList.add("flex");setAuthMode(mode);setTimeout(()=>document.getElementById("authUsername")?.focus(),0);}
-function closeAuth(){const x=document.getElementById("authModal");x.classList.add("hidden");x.classList.remove("flex");}
-function setAuthMode(mode){
- authMode=mode;
- const reset=mode==='reset',register=mode==='register';
- document.getElementById('authLoginTab').className='rounded-md px-2 py-2 text-xs font-semibold '+(!reset&&!register?'bg-slate-800':'text-slate-400');
- document.getElementById('authRegisterTab').className='rounded-md px-2 py-2 text-xs font-semibold '+(register?'bg-slate-800':'text-slate-400');
- document.getElementById('authResetTab').className='rounded-md px-2 py-2 text-xs font-semibold '+(reset?'bg-slate-800':'text-slate-400');
- document.getElementById('authResetToken').classList.toggle('hidden',!reset);
- document.getElementById('authPassword').autocomplete=(register||reset)?'new-password':'current-password';
- document.getElementById('authPassword').placeholder=reset?'New password':'Password';
- document.getElementById('authSubmit').textContent=reset?'Reset password':register?'Create Analyst Account':'Sign in';
- document.getElementById('authMessage').textContent=reset?'Paste the one-time reset code issued by an administrator.':register?'Create an Analyst account for console access.':'Admin and Analyst credentials are supported.';
-}
-async function submitAuth(event){
- event.preventDefault();
- const username=document.getElementById('authUsername').value.trim();
- const password=document.getElementById('authPassword').value;
- const msg=document.getElementById('authMessage');
- msg.className='min-h-5 text-xs text-slate-400';
- msg.textContent='Processing...';
- try{
-  if(authMode==='register'){
-   const r=await fetch(API_BASE+'/api/auth/register',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password,role:'analyst'})});
-   const d=await r.json().catch(()=>({}));
-   if(!r.ok)throw new Error(d.detail||('Registration failed: API '+r.status));
-   msg.textContent='Analyst account created. Switching to login...';
-   msg.className='min-h-5 text-xs text-emerald-400';
-   setAuthMode('login');
-   document.getElementById('authUsername').value=username;
-   document.getElementById('authPassword').value='';
-   return;
-  }
-  if(authMode==='reset'){
-   const resetToken=document.getElementById('authResetToken').value.trim();
-   const r=await fetch(API_BASE+'/api/auth/reset-password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,reset_token:resetToken,new_password:password})});
-   const d=await r.json().catch(()=>({}));
-   if(!r.ok)throw new Error(d.detail||('Reset failed: API '+r.status));
-   msg.textContent='Password reset successfully. You can now sign in.';
-   msg.className='min-h-5 text-xs text-emerald-400';
-   setAuthMode('login');
-   document.getElementById('authPassword').value='';
-   document.getElementById('authResetToken').value='';
-   return;
-  }
-  const r=await fetch(API_BASE+'/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password})});
-  const d=await r.json().catch(()=>({}));
-  if(!r.ok)throw new Error(d.detail||('Login failed: API '+r.status));
-  localStorage.setItem('soc_api_key',d.session_token);
-  localStorage.setItem('soc_user',d.username+'|'+d.role);
-  closeAuth();
-  window.location.href='admin.html';
- }catch(e){
-  msg.textContent=e.message;
-  msg.className='min-h-5 text-xs text-amber-300';
- }
-}
+function openAuth(){window.location.assign(API_BASE+"/auth");}
 
 async function logPublic(action,detail={}){
  if(!participantName)return;

@@ -66,9 +66,9 @@ The public product test is available at:
 
 `https://akash870547-hue.github.io/multi-agent-soc-automation/`
 
-The authenticated production Admin Console is available separately at:
+The authenticated production Admin Console is intended to be available at:
 
-`https://akash870547-hue.github.io/multi-agent-soc-automation/admin.html`
+`https://multi-agent-soc-api.onrender.com/auth` (after deployment of the Phase 2 branch).
 
 The public page is isolated from the authenticated Admin Console. It can submit only limited public telemetry and the one-time HTTPS security-test workflow. It never receives API keys, incidents, audit logs, customer monitoring targets, or administrative controls. The Admin Console connects to the FastAPI backend and requires username/password authentication.
 
@@ -126,6 +126,23 @@ The public attack simulator uses synthetic, non-executing scenarios mapped to MI
 
 `?api=http://localhost:8000`
 
+
+### Account session security (Phase 2)
+
+The browser console is served from the FastAPI origin at `/auth` and `/console`. The GitHub Pages demo links to the hosted login; it does not handle console credentials. Browser sessions use an eight-hour default lifetime, a hashed server-side token and a Secure, HttpOnly, SameSite=Strict cookie. Browser write requests require the configured same origin. The existing X-API-Key interface remains available for integrations.
+
+New public registrations require administrator approval by default; administrators can provision analyst, responder and admin accounts. Users can view and revoke their own active sessions. Optional TOTP MFA uses an encrypted authenticator secret and rejects reuse of the same time-step code. Enabling MFA revokes existing sessions; wait for the next authenticator code to sign in. Password resets do not disable MFA.
+
+Non-admin incident data, event correlation, metrics and website-monitor targets are scoped to the authenticated account or integration identity. Administrators can view all records. Legacy records without a verified owner remain admin-visible rather than being automatically assigned. This is account isolation, not a complete organization/tenant hierarchy.
+
+Deployment requirements:
+- Set `SOC_ALLOW_LOCAL_AUTH=false` and `SOC_BROWSER_ORIGIN` to the exact HTTPS backend origin.
+- Keep `SOC_REQUIRE_REGISTRATION_APPROVAL=true`.
+- Set a persistent secret `SOC_MFA_ENCRYPTION_KEY` (generate once with `python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`). Store it securely outside Git and retain it across restarts; losing it prevents verification of existing MFA secrets.
+- Set `SOC_AUTH_REDIS_URL` to a trusted Redis endpoint to share authentication rate limits across replicas. With no Redis configured, the limiter uses SQLite. The existing SQLite deployment is single-instance; Redis alone does not enable safe multi-instance operation.
+- Build the Docker image to generate the console CSS. Use HTTPS for browser cookie authentication. Test account approval, MFA enrollment/login, session revocation, isolation and cookie behavior on staging before promoting.
+
+MFA account recovery, external identity federation and organization-level tenancy are not included. Do not deploy before deciding on an operator-controlled recovery procedure and backing up the database and MFA encryption key.
 
 ### SOC roles and website monitoring
 

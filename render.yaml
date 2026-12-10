@@ -9,6 +9,16 @@ services:
       mountPath: /data
       sizeGB: 1
     envVars:
+      - key: SOC_BROWSER_ORIGIN
+        value: https://multi-agent-soc-api.onrender.com
+      - key: SOC_REQUIRE_REGISTRATION_APPROVAL
+        value: "true"
+      - key: SOC_MFA_ENCRYPTION_KEY
+        sync: false
+      - key: SOC_ALLOW_LOCAL_AUTH
+        value: "false"
+      - key: SOC_SESSION_TTL_SECONDS
+        value: "28800"
       - key: SOC_DB_PATH
         value: /data/soc_automation.db
       - key: SOC_CORS_ORIGINS
