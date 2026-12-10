@@ -9,6 +9,10 @@ services:
       mountPath: /data
       sizeGB: 1
     envVars:
+      - key: SOC_ALLOW_LOCAL_AUTH
+        value: "false"
+      - key: SOC_SESSION_TTL_SECONDS
+        value: "28800"
       - key: SOC_DB_PATH
         value: /data/soc_automation.db
       - key: SOC_CORS_ORIGINS
