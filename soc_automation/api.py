@@ -182,6 +182,10 @@ def init_db():
             event_id TEXT PRIMARY KEY, payload TEXT NOT NULL, created_at TEXT NOT NULL)""")
         connection.execute("""CREATE TABLE IF NOT EXISTS incidents (
             incident_id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated_at TEXT NOT NULL)""")
+        for table in ("events", "incidents"):
+            if "owner_actor" not in {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}:
+                connection.execute(f"ALTER TABLE {table} ADD COLUMN owner_actor TEXT")
+            connection.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_owner ON {table}(owner_actor)")
         connection.execute("""CREATE TABLE IF NOT EXISTS audit_logs (
             id INTEGER PRIMARY KEY AUTOINCREMENT, action TEXT NOT NULL,
             resource_id TEXT, actor TEXT NOT NULL, created_at TEXT NOT NULL)""")
@@ -271,20 +275,28 @@ def init_db():
 init_db()
 
 
-def save_event(event: SecurityEvent):
-    with db() as connection:
-        connection.execute(
-            "INSERT OR REPLACE INTO events(event_id, payload, created_at) VALUES (?, ?, ?)",
-            (event.event_id, json.dumps(event.model_dump(mode="json")), iso_now()),
-        )
+def save_event(event: SecurityEvent, owner: str | None = None):
+    try:
+        with db() as connection:
+            connection.execute(
+                "INSERT INTO events(event_id,payload,created_at,owner_actor) VALUES (?,?,?,?)",
+                (event.event_id, json.dumps(event.model_dump(mode="json")), iso_now(), owner),
+            )
+    except sqlite3.IntegrityError:
+        raise HTTPException(status_code=409, detail="Event identifier already exists")
 
 
-def save_incident(incident: dict):
+def save_incident(incident: dict, owner: str | None = None, update: bool = False):
     with db() as connection:
-        connection.execute(
-            "INSERT OR REPLACE INTO incidents(incident_id, payload, updated_at) VALUES (?, ?, ?)",
-            (incident["incident_id"], json.dumps(incident), iso_now()),
-        )
+        if update:
+            connection.execute("UPDATE incidents SET payload=?,updated_at=? WHERE incident_id=?",
+                               (json.dumps(incident), iso_now(), incident["incident_id"]))
+        else:
+            try:
+                connection.execute("INSERT INTO incidents(incident_id,payload,updated_at,owner_actor) VALUES (?,?,?,?)",
+                                   (incident["incident_id"], json.dumps(incident), iso_now(), owner))
+            except sqlite3.IntegrityError:
+                raise HTTPException(status_code=409, detail="Incident identifier already exists")
 
 
 def audit(action: str, resource_id: str | None, actor: str):
@@ -295,27 +307,54 @@ def audit(action: str, resource_id: str | None, actor: str):
         )
 
 
-def load_incidents() -> list[dict]:
+def owner_scope(token: str | None, actor: str, role: str) -> str:
+    # Stable, disjoint namespaces prevent account/API-key name collisions.
+    if token and token.startswith("soc_session_"):
+        with db() as connection:
+            row = connection.execute("SELECT user_id FROM users WHERE username=?", (actor,)).fetchone()
+        if row:
+            return "user:" + row["user_id"]
+    if token:
+        with db() as connection:
+            row = connection.execute("SELECT key_id FROM api_keys WHERE key_hash=? AND revoked_at IS NULL",
+                                     (hash_api_key(token),)).fetchone()
+        if row:
+            return "key:" + row["key_id"]
+        return "integration:" + role
+    return "local"
+
+
+def scoped_payloads(table: str, sort: str, owner: str | None = None) -> list[dict]:
     with db() as connection:
-        rows = connection.execute("SELECT payload FROM incidents ORDER BY updated_at ASC").fetchall()
+        if owner is None:
+            rows = connection.execute(f"SELECT payload FROM {table} ORDER BY {sort} ASC").fetchall()
+        else:
+            rows = connection.execute(f"SELECT payload FROM {table} WHERE owner_actor=? ORDER BY {sort} ASC",
+                                      (owner,)).fetchall()
     return [json.loads(row["payload"]) for row in rows]
 
 
-def load_events() -> list[dict]:
-    with db() as connection:
-        rows = connection.execute("SELECT payload FROM events ORDER BY created_at ASC").fetchall()
-    return [json.loads(row["payload"]) for row in rows]
+def load_incidents(owner: str | None = None) -> list[dict]:
+    return scoped_payloads("incidents", "updated_at", owner)
+
+
+def load_events(owner: str | None = None) -> list[dict]:
+    return scoped_payloads("events", "created_at", owner)
 
 
 def find_event(event_id: str) -> dict | None:
     with db() as connection:
-        row = connection.execute("SELECT payload FROM events WHERE event_id = ?", (event_id,)).fetchone()
+        row = connection.execute("SELECT payload FROM events WHERE event_id=?", (event_id,)).fetchone()
     return json.loads(row["payload"]) if row else None
 
 
-def get_incident_or_404(incident_id: str) -> dict:
+def get_incident_or_404(incident_id: str, owner: str | None = None) -> dict:
     with db() as connection:
-        row = connection.execute("SELECT payload FROM incidents WHERE incident_id = ?", (incident_id,)).fetchone()
+        if owner is None:
+            row = connection.execute("SELECT payload FROM incidents WHERE incident_id=?", (incident_id,)).fetchone()
+        else:
+            row = connection.execute("SELECT payload FROM incidents WHERE incident_id=? AND owner_actor=?",
+                                     (incident_id, owner)).fetchone()
     if not row:
         raise HTTPException(status_code=404, detail="Incident not found")
     return json.loads(row["payload"])
@@ -892,6 +931,9 @@ def check_target(target_id: str, url: str, name: str | None = None, actor: str =
             (target_id, iso_now(), status, status_code, response_ms, json.dumps(findings)),
         )
 
+    with db() as connection:
+        owner_row = connection.execute("SELECT owner_actor FROM monitor_targets WHERE target_id=?", (target_id,)).fetchone()
+    owner = owner_row["owner_actor"] if owner_row else None
     for alert_type, message in alerts[:5]:
         event = SecurityEvent(
             event_id=f"WEB-{alert_type.upper()}-{int(time.time()*1000)}",
@@ -901,12 +943,12 @@ def check_target(target_id: str, url: str, name: str | None = None, actor: str =
             destination_ip="0.0.0.0",
             message=message,
         )
-        save_event(event)
+        save_event(event, owner)
         result = process_event(event)
         if result:
             result["findings"].append(f"Website monitoring detected {alert_type} anomaly for {url}.")
             result["findings"].extend(findings[:6])
-            save_incident(result)
+            save_incident(result, owner)
         audit(f"website_{alert_type}_change", target_id, actor)
 
     return {
@@ -1446,7 +1488,7 @@ def _monitor_target_for_actor(target_id: str, actor: str, role: str):
 @app.get("/api/monitor/summary")
 def monitor_summary(x_api_key: str | None = Header(default=None)):
     actor, role = require_role(x_api_key, {"admin", "responder", "analyst"})
-    rows = _monitor_rows(actor, role)
+    rows = _monitor_rows(owner_scope(x_api_key, actor, role), role)
     return {
         "total": len(rows),
         "up": sum(1 for row in rows if row.get("status") == "up"),
@@ -1461,7 +1503,7 @@ def monitor_summary(x_api_key: str | None = Header(default=None)):
 @app.get("/api/monitor/targets")
 def list_monitor_targets(x_api_key: str | None = Header(default=None)):
     actor, role = require_role(x_api_key, {"admin", "responder", "analyst"})
-    return _monitor_rows(actor, role)
+    return _monitor_rows(owner_scope(x_api_key, actor, role), role)
 
 
 @app.post("/api/monitor/targets")
@@ -1480,13 +1522,13 @@ def create_monitor_target(
                 """INSERT INTO monitor_targets
                    (target_id,url,name,status,owner_actor)
                    VALUES (?,?,?,?,?)""",
-                (target_id, str(target.url), name, "unknown", actor),
+                (target_id, str(target.url), name, "unknown", owner_scope(x_api_key, actor, role)),
             )
         except sqlite3.IntegrityError:
             raise HTTPException(status_code=409, detail="This website is already being monitored")
     audit("website_monitor_created", target_id, actor)
     result = check_target(target_id, str(target.url), name=name, actor=actor)
-    result["owner_actor"] = actor
+    result["owner_actor"] = owner_scope(x_api_key, actor, role)
     return result
 
 
@@ -1497,7 +1539,7 @@ def run_monitor_target(
     x_actor: str | None = Header(default=None),
 ):
     actor, role = require_role(x_api_key, {"admin", "responder", "analyst"})
-    row = _monitor_target_for_actor(target_id, actor, role)
+    row = _monitor_target_for_actor(target_id, owner_scope(x_api_key, actor, role), role)
     result = check_target(target_id, row["url"], row["name"], actor=actor)
     result["owner_actor"] = row["owner_actor"]
     return result
@@ -1510,7 +1552,7 @@ def monitor_history(
     x_api_key: str | None = Header(default=None),
 ):
     actor, role = require_role(x_api_key, {"admin", "responder", "analyst"})
-    _monitor_target_for_actor(target_id, actor, role)
+    _monitor_target_for_actor(target_id, owner_scope(x_api_key, actor, role), role)
     limit = max(1, min(limit, 200))
     with db() as connection:
         rows = connection.execute(
@@ -1537,7 +1579,7 @@ def remove_monitor_target(
     x_actor: str | None = Header(default=None),
 ):
     actor, role = require_role(x_api_key, {"admin", "responder", "analyst"})
-    row = _monitor_target_for_actor(target_id, actor, role)
+    row = _monitor_target_for_actor(target_id, owner_scope(x_api_key, actor, role), role)
     with db() as connection:
         connection.execute("DELETE FROM monitor_checks WHERE target_id=?", (target_id,))
         connection.execute("DELETE FROM monitor_targets WHERE target_id=?", (target_id,))
@@ -1545,68 +1587,91 @@ def remove_monitor_target(
     return {"target_id": target_id, "removed": True}
 
 
+@app.get("/api/metrics")
+def metrics(x_api_key: str | None = Header(default=None)):
+    actor, role = require_role(x_api_key, {"admin", "responder", "analyst"})
+    incidents = load_incidents(None if role == "admin" else owner_scope(x_api_key, actor, role))
+    def mean_delta(first, last):
+        values = []
+        for item in incidents:
+            try:
+                delta = (datetime.fromisoformat(item[last]) - datetime.fromisoformat(item[first])).total_seconds()
+                if delta >= 0:
+                    values.append(delta)
+            except (KeyError, TypeError, ValueError):
+                continue
+        return round(sum(values) / len(values), 2) if values else None
+    return {"active_alerts": sum(i.get("status") != "resolved" for i in incidents),
+            "critical": sum(str(i.get("severity", "")).lower() == "critical" and i.get("status") != "resolved" for i in incidents),
+            "investigating": sum(i.get("status") == "investigating" for i in incidents),
+            "resolved": sum(i.get("status") == "resolved" for i in incidents),
+            "mttd_seconds": mean_delta("event_timestamp", "detected_at"),
+            "mttr_seconds": mean_delta("detected_at", "resolved_at")}
+
+
 @app.get("/api/incidents")
 def list_incidents(x_api_key: str | None = Header(default=None)):
-    require_role(x_api_key, {"admin", "responder", "analyst"})
-    return load_incidents()
+    actor, role = require_role(x_api_key, {"admin", "responder", "analyst"})
+    return load_incidents(None if role == "admin" else owner_scope(x_api_key, actor, role))
 
 
 @app.get("/api/incidents/{incident_id}")
 def get_incident(incident_id: str, x_api_key: str | None = Header(default=None)):
-    require_role(x_api_key, {"admin", "responder", "analyst"})
-    return get_incident_or_404(incident_id)
+    actor, role = require_role(x_api_key, {"admin", "responder", "analyst"})
+    return get_incident_or_404(incident_id, None if role == "admin" else owner_scope(x_api_key, actor, role))
 
 
 @app.post("/api/incidents/{incident_id}/approve")
 def approve_incident(incident_id: str, x_api_key: str | None = Header(default=None), x_actor: str | None = Header(default=None)):
-    actor, _ = require_role(x_api_key, {"admin", "responder"})
-    incident = get_incident_or_404(incident_id)
+    actor, role = require_role(x_api_key, {"admin", "responder"})
+    incident = get_incident_or_404(incident_id, None if role == "admin" else owner_scope(x_api_key, actor, role))
     incident["governance"]["approved"] = True
     incident["governance"]["approved_at"] = iso_now()
     incident["approved_actions"] = incident["recommendations"]
-    save_incident(incident)
+    save_incident(incident, update=True)
     audit("approve_incident", incident_id, actor)
     return incident
 
 
 @app.post("/api/incidents/{incident_id}/acknowledge")
 def acknowledge_incident(incident_id: str, x_api_key: str | None = Header(default=None), x_actor: str | None = Header(default=None)):
-    actor, _ = require_role(x_api_key, {"admin", "responder", "analyst"})
-    incident = get_incident_or_404(incident_id)
+    actor, role = require_role(x_api_key, {"admin", "responder", "analyst"})
+    incident = get_incident_or_404(incident_id, None if role == "admin" else owner_scope(x_api_key, actor, role))
     if not incident.get("acknowledged_at"):
         incident["acknowledged_at"] = iso_now()
     if incident["status"] == "open":
         incident["status"] = "investigating"
-    save_incident(incident)
+    save_incident(incident, update=True)
     audit("acknowledge_incident", incident_id, actor)
     return incident
 
 
 @app.post("/api/incidents/{incident_id}/resolve")
 def resolve_incident(incident_id: str, x_api_key: str | None = Header(default=None), x_actor: str | None = Header(default=None)):
-    actor, _ = require_role(x_api_key, {"admin", "responder"})
-    incident = get_incident_or_404(incident_id)
+    actor, role = require_role(x_api_key, {"admin", "responder"})
+    incident = get_incident_or_404(incident_id, None if role == "admin" else owner_scope(x_api_key, actor, role))
     if not incident.get("acknowledged_at"):
         incident["acknowledged_at"] = iso_now()
     incident["resolved_at"] = iso_now()
     incident["status"] = "resolved"
-    save_incident(incident)
+    save_incident(incident, update=True)
     audit("resolve_incident", incident_id, actor)
     return incident
 
 
 @app.post("/api/events")
 def ingest_event(event: SecurityEvent, x_api_key: str | None = Header(default=None), x_actor: str | None = Header(default=None)):
-    actor, _ = require_role(x_api_key, {"admin", "responder", "analyst"})
-    rate_limit(x_api_key or "anonymous")
-    prior_events = load_events()
-    save_event(event)
+    actor, role = require_role(x_api_key, {"admin", "responder", "analyst"})
+    owner = owner_scope(x_api_key, actor, role)
+    rate_limit(owner)
+    prior_events = load_events(owner)
+    save_event(event, owner)
     result = process_event(event)
     if result:
         result["correlation"] = correlate_event(event, prior_events)
         if result["correlation"]["matched"]:
             result["findings"].append(f"Correlated with {len(result['correlation']['related_events'])} recent event(s) using shared security pivots.")
-        save_incident(result)
+        save_incident(result, owner)
     audit("ingest_event", event.event_id, actor)
     return {"detected": result is not None, "incident": result}
 
