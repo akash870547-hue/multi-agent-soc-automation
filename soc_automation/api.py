@@ -113,13 +113,18 @@ def iso_now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 PASSWORD_ITERATIONS = 310000
+SESSION_TTL_SECONDS = max(60, int(os.getenv("SOC_SESSION_TTL_SECONDS", "28800")))
+ALLOW_LOCAL_AUTH = os.getenv("SOC_ALLOW_LOCAL_AUTH", "false" if os.getenv("RENDER", "").lower() == "true" else "true").lower() in {"1", "true", "yes"}
+AUTH_LOGIN_LIMIT = 10
+AUTH_RESET_LIMIT = 5
+AUTH_RATE_WINDOW = 300
 ALLOWED_USER_ROLES = {"admin", "analyst"}
 RESERVED_USER_ROLES = {"super_admin"}
 
 
 def hash_password(password: str) -> str:
-    if len(password) < 12:
-        raise HTTPException(status_code=400, detail="Password must be at least 12 characters")
+    if not 12 <= len(password) <= 256:
+        raise HTTPException(status_code=400, detail="Password must be between 12 and 256 characters")
     salt = os.urandom(16)
     derived = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt, PASSWORD_ITERATIONS, dklen=32)
     return "pbkdf2_sha256$" + str(PASSWORD_ITERATIONS) + "$" +         base64.urlsafe_b64encode(salt).decode().rstrip("=") + "$" +         base64.urlsafe_b64encode(derived).decode().rstrip("=")
@@ -310,32 +315,44 @@ def hash_api_key(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
 
+def session_expiry(created_at: str) -> datetime:
+    created = datetime.fromisoformat(created_at)
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    return created + timedelta(seconds=SESSION_TTL_SECONDS)
+
+
 def authenticate(x_api_key: str | None) -> tuple[str, str]:
-    if not (API_KEY or any(ROLE_KEYS.values())):
+    if not x_api_key and ALLOW_LOCAL_AUTH and not (API_KEY or any(ROLE_KEYS.values())):
         return "local", "admin"
-    if API_KEY and x_api_key == API_KEY:
-        return "api-client", "admin"
-    for role, key in ROLE_KEYS.items():
-        if key and x_api_key == key:
-            return role, role
     if x_api_key:
+        if API_KEY and hmac.compare_digest(x_api_key.encode(), API_KEY.encode()):
+            return "api-client", "admin"
+        for role, key in ROLE_KEYS.items():
+            if key and hmac.compare_digest(x_api_key.encode(), key.encode()):
+                return role, role
         digest = hash_api_key(x_api_key)
         with db() as connection:
-            rows = connection.execute(
-                "SELECT key_id, role, key_hash, name FROM api_keys WHERE revoked_at IS NULL"
-            ).fetchall()
-            for row in rows:
-                if hmac.compare_digest(digest, row["key_hash"]):
+            row = connection.execute(
+                "SELECT key_id, role, name, created_at FROM api_keys WHERE key_hash=? AND revoked_at IS NULL",
+                (digest,),
+            ).fetchone()
+            if row:
+                if row["key_id"].startswith("sess_"):
+                    if not row["name"].startswith("session:"):
+                        raise HTTPException(status_code=401, detail="Invalid session")
                     actor = row["name"].removeprefix("session:")
-                    if row["name"].startswith("session:"):
-                        user_row = connection.execute(
-                            "SELECT revoked_at FROM users WHERE username=?",
-                            (actor,),
-                        ).fetchone()
-                        if not user_row or user_row["revoked_at"]:
-                            continue
-                    return actor or row["key_id"], row["role"]
-
+                    user = connection.execute(
+                        "SELECT role, revoked_at FROM users WHERE username=?", (actor,)
+                    ).fetchone()
+                    try:
+                        expired = session_expiry(row["created_at"]) <= datetime.now(timezone.utc)
+                    except (ValueError, TypeError, OverflowError):
+                        expired = True
+                    if user and not user["revoked_at"] and not expired:
+                        return actor, user["role"]
+                else:
+                    return row["name"] or row["key_id"], row["role"]
     raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
 
@@ -909,9 +926,10 @@ def register_user(payload: UserRegister, http_request: Request):
     return {"registered": True, "user_id": user_id, "username": username, "role": role}
 
 @app.post("/api/auth/login")
-def login(request: LoginRequest):
+def login(request: LoginRequest, http_request: Request):
+    rate_limit(f"login:{_public_client_host(http_request)}", AUTH_LOGIN_LIMIT, AUTH_RATE_WINDOW)
     username = request.username.strip()
-    if not username or not request.password:
+    if not username or len(username) > 40 or not request.password or len(request.password) > 256:
         raise HTTPException(status_code=400, detail="Username and password are required")
     with db() as connection:
         row = connection.execute(
@@ -923,12 +941,35 @@ def login(request: LoginRequest):
 
     raw_session = "soc_session_" + secrets.token_urlsafe(36)
     key_id = "sess_" + secrets.token_hex(8)
+    created_at = iso_now()
     with db() as connection:
-        connection.execute(
-            "INSERT INTO api_keys(key_id,name,role,key_hash,created_at) VALUES (?,?,?,?,?)",
-            (key_id, "session:" + row["username"], row["role"], hash_api_key(raw_session), iso_now()),
+        inserted = connection.execute(
+            """INSERT INTO api_keys(key_id,name,role,key_hash,created_at)
+               SELECT ?, 'session:' || username, role, ?, ? FROM users
+               WHERE user_id=? AND password_hash=? AND revoked_at IS NULL AND role=?""",
+            (key_id, hash_api_key(raw_session), created_at, row["user_id"], row["password_hash"], row["role"]),
         )
-    return {"session_token": raw_session, "username": row["username"], "role": row["role"], "expires": "session"}
+        if inserted.rowcount != 1:
+            raise HTTPException(status_code=401, detail="Invalid username or password")
+    audit("login", key_id, row["username"])
+    return {"session_token": raw_session, "username": row["username"], "role": row["role"],
+            "expires": session_expiry(created_at).isoformat()}
+
+
+@app.post("/api/auth/logout")
+def logout(x_api_key: str | None = Header(default=None)):
+    if not x_api_key or not x_api_key.startswith("soc_session_"):
+        raise HTTPException(status_code=401, detail="Session token required")
+    with db() as connection:
+        row = connection.execute(
+            "SELECT key_id, name FROM api_keys WHERE key_hash=? AND revoked_at IS NULL",
+            (hash_api_key(x_api_key),),
+        ).fetchone()
+        if not row or not row["key_id"].startswith("sess_"):
+            raise HTTPException(status_code=401, detail="Invalid session")
+        connection.execute("UPDATE api_keys SET revoked_at=? WHERE key_id=?", (iso_now(), row["key_id"]))
+    audit("logout", row["key_id"], row["name"].removeprefix("session:"))
+    return {"logged_out": True}
 
 
 @app.get("/api/auth/users")
@@ -1036,13 +1077,15 @@ def revoke_user(
 
 
 @app.post("/api/auth/reset-password")
-def reset_password(payload: PasswordResetRequest):
+def reset_password(payload: PasswordResetRequest, http_request: Request):
+    rate_limit(f"reset:{_public_client_host(http_request)}", AUTH_RESET_LIMIT, AUTH_RATE_WINDOW)
     username = payload.username.strip().lower()
     if not username or len(payload.new_password) < 12:
         raise HTTPException(status_code=400, detail="Username and a password of at least 12 characters are required")
     token_hash = hash_api_key(payload.reset_token.strip())
     now = datetime.now(timezone.utc)
     with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
         row = connection.execute(
             """SELECT r.id,r.user_id,r.expires_at,u.username,u.revoked_at
                FROM password_resets r JOIN users u ON u.user_id=r.user_id
@@ -1094,8 +1137,8 @@ def create_api_key(request: ApiKeyCreate, x_api_key: str | None = Header(default
     if role not in {"analyst", "responder", "admin"}:
         raise HTTPException(status_code=400, detail="Role must be analyst, responder, or admin")
     name = request.name.strip()[:80]
-    if not name:
-        raise HTTPException(status_code=400, detail="Key name is required")
+    if not name or name.startswith("session:"):
+        raise HTTPException(status_code=400, detail="A non-reserved key name is required")
     raw_key = "soc_" + secrets.token_urlsafe(32)
     key_id = "key_" + secrets.token_hex(8)
     with db() as connection:
