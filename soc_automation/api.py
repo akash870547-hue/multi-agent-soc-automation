@@ -16,7 +16,12 @@ import ssl
 from urllib.parse import urlparse
 from collections import defaultdict, deque
 
-from fastapi import FastAPI, Header, HTTPException, Request
+from pathlib import Path
+from fastapi import FastAPI, Header, HTTPException, Request, Response
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+import pyotp
+from cryptography.fernet import Fernet, InvalidToken
+import redis
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, HttpUrl
 
@@ -81,6 +86,12 @@ class UserGenerate(BaseModel):
 class LoginRequest(BaseModel):
     username: str
     password: str
+    otp: str | None = None
+
+
+class MFARequest(BaseModel):
+    password: str
+    otp: str | None = None
 
 
 class UserRegister(BaseModel):
@@ -118,7 +129,11 @@ ALLOW_LOCAL_AUTH = os.getenv("SOC_ALLOW_LOCAL_AUTH", "false" if os.getenv("RENDE
 AUTH_LOGIN_LIMIT = 10
 AUTH_RESET_LIMIT = 5
 AUTH_RATE_WINDOW = 300
-ALLOWED_USER_ROLES = {"admin", "analyst"}
+ALLOWED_USER_ROLES = {"admin", "analyst", "responder"}
+REQUIRE_REGISTRATION_APPROVAL = os.getenv("SOC_REQUIRE_REGISTRATION_APPROVAL", "true").lower() in {"1", "true", "yes"}
+COOKIE_NAME = "__Host-soc_session"
+DASHBOARD_DIR = Path(__file__).resolve().parents[1] / "dashboard"
+REDIS_URL = os.getenv("SOC_AUTH_REDIS_URL", "")
 RESERVED_USER_ROLES = {"super_admin"}
 
 
@@ -151,7 +166,7 @@ def ensure_bootstrap_admin(connection: sqlite3.Connection) -> None:
     row = connection.execute("SELECT user_id FROM users WHERE username=?", (username,)).fetchone()
     if row:
         connection.execute(
-            "UPDATE users SET role='admin', password_hash=?, revoked_at=NULL WHERE user_id=?",
+            "UPDATE users SET role='admin', password_hash=?, revoked_at=NULL, approved=1 WHERE user_id=?",
             (password_hash, row["user_id"]),
         )
         return
@@ -177,6 +192,13 @@ def init_db():
             user_id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE,
             role TEXT NOT NULL, password_hash TEXT NOT NULL,
             created_at TEXT NOT NULL, revoked_at TEXT)""")
+        user_columns = {row[1] for row in connection.execute("PRAGMA table_info(users)")}
+        for column, definition in {"approved": "INTEGER NOT NULL DEFAULT 1", "mfa_secret": "TEXT", "mfa_pending": "TEXT", "mfa_last_step": "INTEGER NOT NULL DEFAULT -1"}.items():
+            if column not in user_columns:
+                connection.execute(f"ALTER TABLE users ADD COLUMN {column} {definition}")
+        connection.execute("CREATE TABLE IF NOT EXISTS auth_attempts (bucket TEXT NOT NULL, attempted_at REAL NOT NULL)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_auth_attempts ON auth_attempts(bucket, attempted_at)")
+        connection.execute("CREATE INDEX IF NOT EXISTS idx_auth_attempts_time ON auth_attempts(attempted_at)")
         connection.execute("""CREATE TABLE IF NOT EXISTS password_resets (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             user_id TEXT NOT NULL,
@@ -311,6 +333,56 @@ def rate_limit(client_key: str, limit: int | None = None, window: int | None = N
     bucket.append(now)
 
 
+def auth_rate_limit(bucket: str, limit: int, window: int):
+    """Shared Redis limiter when configured; transactional SQLite otherwise."""
+    now = time.time()
+    if REDIS_URL:
+        try:
+            client = redis.Redis.from_url(REDIS_URL, socket_timeout=2, socket_connect_timeout=2)
+            key = "soc:auth:" + hashlib.sha256(bucket.encode()).hexdigest()
+            allowed = client.eval(
+                """redis.call('ZREMRANGEBYSCORE',KEYS[1],'-inf',ARGV[1])
+                if redis.call('ZCARD',KEYS[1]) >= tonumber(ARGV[2]) then return 0 end
+                redis.call('ZADD',KEYS[1],ARGV[3],ARGV[4])
+                redis.call('EXPIRE',KEYS[1],ARGV[5])
+                return 1""", 1, key, now-window, limit, now, secrets.token_hex(16), window
+            )
+        except redis.RedisError:
+            raise HTTPException(status_code=503, detail="Authentication temporarily unavailable")
+        if not allowed:
+            raise HTTPException(status_code=429, detail="Rate limit exceeded")
+        return
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("DELETE FROM auth_attempts WHERE attempted_at < ?", (now-600,))
+        count = connection.execute("SELECT COUNT(*) FROM auth_attempts WHERE bucket=? AND attempted_at>?",
+                                   (bucket, now-window)).fetchone()[0]
+        if count >= limit:
+            raise HTTPException(status_code=429, detail="Rate limit exceeded")
+        connection.execute("INSERT INTO auth_attempts VALUES (?,?)", (bucket, now))
+
+
+def mfa_cipher():
+    try:
+        return Fernet(os.environ["SOC_MFA_ENCRYPTION_KEY"].encode())
+    except (KeyError, ValueError):
+        raise HTTPException(status_code=503, detail="MFA encryption is not configured")
+
+
+def consume_totp(connection, user, otp):
+    if not otp or len(otp) != 6 or not otp.isascii() or not otp.isdigit():
+        raise HTTPException(status_code=401, detail="Valid authenticator code required")
+    try:
+        secret = mfa_cipher().decrypt(user["mfa_secret"].encode()).decode()
+    except InvalidToken:
+        raise HTTPException(status_code=503, detail="MFA temporarily unavailable")
+    totp = pyotp.TOTP(secret)
+    step = int(time.time()) // 30
+    if step <= user["mfa_last_step"] or not hmac.compare_digest(totp.at(step*30), otp):
+        raise HTTPException(status_code=401, detail="Invalid or previously used authenticator code")
+    connection.execute("UPDATE users SET mfa_last_step=? WHERE user_id=?", (step, user["user_id"]))
+
+
 def hash_api_key(key: str) -> str:
     return hashlib.sha256(key.encode("utf-8")).hexdigest()
 
@@ -343,13 +415,13 @@ def authenticate(x_api_key: str | None) -> tuple[str, str]:
                         raise HTTPException(status_code=401, detail="Invalid session")
                     actor = row["name"].removeprefix("session:")
                     user = connection.execute(
-                        "SELECT role, revoked_at FROM users WHERE username=?", (actor,)
+                        "SELECT role, revoked_at, approved FROM users WHERE username=?", (actor,)
                     ).fetchone()
                     try:
                         expired = session_expiry(row["created_at"]) <= datetime.now(timezone.utc)
                     except (ValueError, TypeError, OverflowError):
                         expired = True
-                    if user and not user["revoked_at"] and not expired:
+                    if user and user["approved"] and not user["revoked_at"] and not expired:
                         return actor, user["role"]
                 else:
                     return row["name"] or row["key_id"], row["role"]
@@ -903,7 +975,7 @@ def ready():
 
 @app.post("/api/auth/register")
 def register_user(payload: UserRegister, http_request: Request):
-    rate_limit(f"register:{_public_client_host(http_request)}", 5, 600)
+    auth_rate_limit(f"register:{_public_client_host(http_request)}", 5, 600)
     username = payload.username.strip().lower()
     role = payload.role.lower().strip()
     if role != "analyst":
@@ -917,36 +989,44 @@ def register_user(payload: UserRegister, http_request: Request):
     try:
         with db() as connection:
             connection.execute(
-                "INSERT INTO users(user_id,username,role,password_hash,created_at) VALUES (?,?,?,?,?)",
-                (user_id, username, role, password_hash, iso_now()),
+                "INSERT INTO users(user_id,username,role,password_hash,created_at,approved) VALUES (?,?,?,?,?,?)",
+                (user_id, username, role, password_hash, iso_now(), int(not REQUIRE_REGISTRATION_APPROVAL)),
             )
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail="Username already exists")
     audit("self_register", user_id, "public")
-    return {"registered": True, "user_id": user_id, "username": username, "role": role}
+    return {"registered": True, "user_id": user_id, "username": username, "role": role, "pending_approval": REQUIRE_REGISTRATION_APPROVAL}
 
 @app.post("/api/auth/login")
 def login(request: LoginRequest, http_request: Request):
-    rate_limit(f"login:{_public_client_host(http_request)}", AUTH_LOGIN_LIMIT, AUTH_RATE_WINDOW)
+    auth_rate_limit(f"login:{_public_client_host(http_request)}", AUTH_LOGIN_LIMIT, AUTH_RATE_WINDOW)
     username = request.username.strip()
     if not username or len(username) > 40 or not request.password or len(request.password) > 256:
         raise HTTPException(status_code=400, detail="Username and password are required")
     with db() as connection:
         row = connection.execute(
-            "SELECT user_id, username, role, password_hash FROM users WHERE username=? AND revoked_at IS NULL",
+            "SELECT user_id, username, role, password_hash, approved, mfa_secret FROM users WHERE username=? AND revoked_at IS NULL",
             (username,),
         ).fetchone()
     if not row or not verify_password(request.password, row["password_hash"]):
         raise HTTPException(status_code=401, detail="Invalid username or password")
 
+    if not row["approved"]:
+        raise HTTPException(status_code=403, detail="Account approval pending")
     raw_session = "soc_session_" + secrets.token_urlsafe(36)
     key_id = "sess_" + secrets.token_hex(8)
     created_at = iso_now()
     with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        current = connection.execute("SELECT * FROM users WHERE user_id=?", (row["user_id"],)).fetchone()
+        if not current or current["password_hash"] != row["password_hash"] or current["revoked_at"] or not current["approved"]:
+            raise HTTPException(status_code=401, detail="Invalid credentials")
+        if current["mfa_secret"]:
+            consume_totp(connection, current, request.otp)
         inserted = connection.execute(
             """INSERT INTO api_keys(key_id,name,role,key_hash,created_at)
                SELECT ?, 'session:' || username, role, ?, ? FROM users
-               WHERE user_id=? AND password_hash=? AND revoked_at IS NULL AND role=?""",
+               WHERE user_id=? AND password_hash=? AND revoked_at IS NULL AND approved=1 AND role=?""",
             (key_id, hash_api_key(raw_session), created_at, row["user_id"], row["password_hash"], row["role"]),
         )
         if inserted.rowcount != 1:
@@ -977,7 +1057,7 @@ def list_users(x_api_key: str | None = Header(default=None)):
     require_role(x_api_key, {"admin"})
     with db() as connection:
         rows = connection.execute(
-            "SELECT user_id,username,role,created_at,revoked_at FROM users ORDER BY username"
+            "SELECT user_id,username,role,created_at,revoked_at,approved, mfa_secret IS NOT NULL AS mfa_enabled FROM users ORDER BY username"
         ).fetchall()
     return [dict(row) for row in rows]
 
@@ -1004,7 +1084,7 @@ def create_password_reset(
             "INSERT INTO password_resets(user_id,token_hash,created_at,expires_at) VALUES (?,?,?,?)",
             (user_id, token_hash, created, expires),
         )
-    audit("create_password_reset", user_id, x_actor or actor)
+    audit("create_password_reset", user_id, actor)
     return {
         "user_id": user_id,
         "username": row["username"],
@@ -1025,7 +1105,7 @@ def generate_user(
     if role in RESERVED_USER_ROLES or role not in ALLOWED_USER_ROLES:
         raise HTTPException(
             status_code=400,
-            detail="Only admin and analyst credentials can be generated. super_admin is reserved for future use.",
+            detail="Only admin, responder and analyst credentials can be generated.",
         )
     username = (request.username or "").strip().lower()
     if username:
@@ -1033,7 +1113,7 @@ def generate_user(
             raise HTTPException(status_code=400, detail="Username may contain only letters, numbers, underscores, or hyphens")
         username = username[:40]
     else:
-        prefix = "admin" if role == "admin" else "analyst"
+        prefix = role
         username = f"{prefix}_{secrets.token_hex(3)}"
     password = secrets.token_urlsafe(18) + "A1!"
     password_hash = hash_password(password)
@@ -1046,7 +1126,7 @@ def generate_user(
             )
     except sqlite3.IntegrityError:
         raise HTTPException(status_code=409, detail="Username already exists")
-    audit("create_user", user_id, x_actor or actor)
+    audit("create_user", user_id, actor)
     return {
         "user_id": user_id,
         "username": username,
@@ -1072,13 +1152,13 @@ def revoke_user(
         username = row["username"]
         connection.execute("UPDATE users SET revoked_at=? WHERE user_id=?", (iso_now(), user_id))
         connection.execute("UPDATE api_keys SET revoked_at=? WHERE name=?", (iso_now(), "session:" + username))
-    audit("revoke_user", user_id, x_actor or actor)
+    audit("revoke_user", user_id, actor)
     return {"user_id": user_id, "revoked": True}
 
 
 @app.post("/api/auth/reset-password")
 def reset_password(payload: PasswordResetRequest, http_request: Request):
-    rate_limit(f"reset:{_public_client_host(http_request)}", AUTH_RESET_LIMIT, AUTH_RATE_WINDOW)
+    auth_rate_limit(f"reset:{_public_client_host(http_request)}", AUTH_RESET_LIMIT, AUTH_RATE_WINDOW)
     username = payload.username.strip().lower()
     if not username or len(payload.new_password) < 12:
         raise HTTPException(status_code=400, detail="Username and a password of at least 12 characters are required")
@@ -1126,7 +1206,7 @@ def me(x_api_key: str | None = Header(default=None)):
 def list_api_keys(x_api_key: str | None = Header(default=None)):
     require_role(x_api_key, {"admin"})
     with db() as connection:
-        rows = connection.execute("SELECT key_id,name,role,created_at,revoked_at FROM api_keys ORDER BY created_at DESC").fetchall()
+        rows = connection.execute("SELECT key_id,name,role,created_at,revoked_at FROM api_keys WHERE key_id NOT LIKE 'sess_%' ORDER BY created_at DESC").fetchall()
     return [dict(row) for row in rows]
 
 
@@ -1144,7 +1224,7 @@ def create_api_key(request: ApiKeyCreate, x_api_key: str | None = Header(default
     with db() as connection:
         connection.execute("INSERT INTO api_keys(key_id,name,role,key_hash,created_at) VALUES (?,?,?,?,?)",
                            (key_id, name, role, hash_api_key(raw_key), iso_now()))
-    audit("create_api_key", key_id, x_actor or actor)
+    audit("create_api_key", key_id, actor)
     return {"key_id": key_id, "name": name, "role": role, "api_key": raw_key,
             "warning": "Store this key securely. It will not be shown again."}
 
@@ -1157,7 +1237,7 @@ def revoke_api_key(key_id: str, x_api_key: str | None = Header(default=None), x_
         if not row:
             raise HTTPException(status_code=404, detail="API key not found")
         connection.execute("UPDATE api_keys SET revoked_at=? WHERE key_id=?", (iso_now(), key_id))
-    audit("revoke_api_key", key_id, x_actor or actor)
+    audit("revoke_api_key", key_id, actor)
     return {"key_id": key_id, "revoked": True}
 
 
@@ -1249,13 +1329,13 @@ def create_monitor_target(
                 """INSERT INTO monitor_targets
                    (target_id,url,name,status,owner_actor)
                    VALUES (?,?,?,?,?)""",
-                (target_id, str(target.url), name, "unknown", x_actor or actor),
+                (target_id, str(target.url), name, "unknown", actor),
             )
         except sqlite3.IntegrityError:
             raise HTTPException(status_code=409, detail="This website is already being monitored")
-    audit("website_monitor_created", target_id, x_actor or actor)
-    result = check_target(target_id, str(target.url), name=name, actor=x_actor or actor)
-    result["owner_actor"] = x_actor or actor
+    audit("website_monitor_created", target_id, actor)
+    result = check_target(target_id, str(target.url), name=name, actor=actor)
+    result["owner_actor"] = actor
     return result
 
 
@@ -1267,7 +1347,7 @@ def run_monitor_target(
 ):
     actor, role = require_role(x_api_key, {"admin", "responder", "analyst"})
     row = _monitor_target_for_actor(target_id, actor, role)
-    result = check_target(target_id, row["url"], row["name"], actor=x_actor or actor)
+    result = check_target(target_id, row["url"], row["name"], actor=actor)
     result["owner_actor"] = row["owner_actor"]
     return result
 
@@ -1310,7 +1390,7 @@ def remove_monitor_target(
     with db() as connection:
         connection.execute("DELETE FROM monitor_checks WHERE target_id=?", (target_id,))
         connection.execute("DELETE FROM monitor_targets WHERE target_id=?", (target_id,))
-    audit("website_monitor_removed", target_id, x_actor or actor)
+    audit("website_monitor_removed", target_id, actor)
     return {"target_id": target_id, "removed": True}
 
 
@@ -1334,7 +1414,7 @@ def approve_incident(incident_id: str, x_api_key: str | None = Header(default=No
     incident["governance"]["approved_at"] = iso_now()
     incident["approved_actions"] = incident["recommendations"]
     save_incident(incident)
-    audit("approve_incident", incident_id, x_actor or actor)
+    audit("approve_incident", incident_id, actor)
     return incident
 
 
@@ -1347,7 +1427,7 @@ def acknowledge_incident(incident_id: str, x_api_key: str | None = Header(defaul
     if incident["status"] == "open":
         incident["status"] = "investigating"
     save_incident(incident)
-    audit("acknowledge_incident", incident_id, x_actor or actor)
+    audit("acknowledge_incident", incident_id, actor)
     return incident
 
 
@@ -1360,7 +1440,7 @@ def resolve_incident(incident_id: str, x_api_key: str | None = Header(default=No
     incident["resolved_at"] = iso_now()
     incident["status"] = "resolved"
     save_incident(incident)
-    audit("resolve_incident", incident_id, x_actor or actor)
+    audit("resolve_incident", incident_id, actor)
     return incident
 
 
@@ -1376,7 +1456,7 @@ def ingest_event(event: SecurityEvent, x_api_key: str | None = Header(default=No
         if result["correlation"]["matched"]:
             result["findings"].append(f"Correlated with {len(result['correlation']['related_events'])} recent event(s) using shared security pivots.")
         save_incident(result)
-    audit("ingest_event", event.event_id, x_actor or actor)
+    audit("ingest_event", event.event_id, actor)
     return {"detected": result is not None, "incident": result}
 
 
