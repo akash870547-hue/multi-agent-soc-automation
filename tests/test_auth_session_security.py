@@ -15,6 +15,8 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(api, "API_KEY", None)
     monkeypatch.setattr(api, "ROLE_KEYS", {})
     monkeypatch.setattr(api, "ALLOW_LOCAL_AUTH", False)
+    monkeypatch.setattr(api, "REQUIRE_REGISTRATION_APPROVAL", False)
+    monkeypatch.setattr(api, "REDIS_URL", "")
     monkeypatch.setattr(api, "_request_log", defaultdict(deque))
     monkeypatch.delenv("SOC_BOOTSTRAP_ADMIN_USERNAME", raising=False)
     monkeypatch.delenv("SOC_BOOTSTRAP_ADMIN_PASSWORD_HASH", raising=False)
