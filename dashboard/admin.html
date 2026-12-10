@@ -160,7 +160,7 @@ body.theme-graphite header{background:rgba(17,17,17,.96)!important}
 <script>
 const params=new URLSearchParams(location.search);
 const API_BASE=(params.get("api") || "https://multi-agent-soc-api.onrender.com").replace(/\/$/,"");
-const API_HEADERS=()=>{const key=localStorage.getItem("soc_api_key") || "";return key?{"X-API-Key":key}:{};};
+const API_HEADERS=()=>{const key=sessionStorage.getItem("soc_api_key") || "";return key?{"X-API-Key":key}:{};};
 function setAdminTheme(theme){
  document.body.classList.remove("theme-slate","theme-light","theme-hacker","theme-kali","theme-graphite");
  if(theme!=="slate")document.body.classList.add("theme-"+theme);
@@ -170,7 +170,7 @@ function setAdminTheme(theme){
 setAdminTheme(localStorage.getItem("soc_admin_theme")||"slate");
 
 function updateAuthStatus(ok=null){
- const el=document.getElementById("authStatus"), key=localStorage.getItem("soc_api_key")||"";
+ const el=document.getElementById("authStatus"), key=sessionStorage.getItem("soc_api_key")||"";
  el.textContent=!key?"Not configured":ok===true?"Authenticated":"Key saved";
  el.className="rounded-full border px-3 py-1 text-xs "+(!key?"border-slate-700 text-slate-400":ok===true?"border-emerald-500/30 bg-emerald-500/10 text-emerald-400":"border-amber-500/30 bg-amber-500/10 text-amber-400");
 }
@@ -242,7 +242,7 @@ async function ingest(){
  const message=document.getElementById("message").value,sourceIp=document.getElementById("sourceIp").value,destIp=document.getElementById("destIp").value;
  const event={event_id:"EVT-"+Date.now(),source:"dashboard",event_type:"security_event",source_ip:sourceIp,destination_ip:destIp,message};
  if(!API_BASE){document.getElementById("notice").textContent="Production API is not configured.";return;}
- if(!localStorage.getItem("soc_api_key")){document.getElementById("notice").textContent="Connect with a valid API key first.";return;}
+ if(!sessionStorage.getItem("soc_api_key")){document.getElementById("notice").textContent="Connect with a valid API key first.";return;}
  try{
   const r=await fetch(API_BASE+"/api/events",{method:"POST",headers:{"Content-Type":"application/json",...API_HEADERS()},body:JSON.stringify(event)});
   const body=await r.json().catch(()=>({}));
@@ -259,11 +259,12 @@ function simulate(){document.getElementById("message").value="SQL injection dete
 
 async function loadMe(){
  if(!API_BASE)return;
- const token=localStorage.getItem("soc_api_key");
+ const token=sessionStorage.getItem("soc_api_key");
  if(!token){location.href="public.html?auth=1";return;}
  try{
   const r=await fetch(API_BASE+"/api/me",{headers:{...API_HEADERS()}});
-  if(!r.ok){localStorage.removeItem("soc_api_key");localStorage.removeItem("soc_user");location.href="public.html?auth=1";return;}
+  if(r.status===401||r.status===403){clearSession();location.href="public.html?auth=1";return;}
+  if(!r.ok)throw new Error("Session validation unavailable");
   const d=await r.json(); updateAuthStatus(true);
   window.socRole=d.role||"unknown";
   document.getElementById("sessionUser").textContent=(d.actor||"user")+" • "+(d.role||"unknown").toUpperCase();
@@ -478,7 +479,27 @@ async function loadAuditLogs(){
   document.getElementById("auditLogs").innerHTML=rows.length?`<table class="w-full text-left"><thead class="text-slate-500"><tr><th class="p-2">Time</th><th class="p-2">Action</th><th class="p-2">Resource</th><th class="p-2">Actor</th></tr></thead><tbody>${rows.map(x=>`<tr class="border-t border-slate-800"><td class="p-2">${esc(new Date(x.created_at).toLocaleString())}</td><td class="p-2">${esc(x.action)}</td><td class="p-2">${esc(x.resource_id||"-")}</td><td class="p-2">${esc(x.actor)}</td></tr>`).join("")}</tbody></table>`:'<div class="text-slate-500">No audit entries yet.</div>';
  }catch(e){document.getElementById("auditLogs").textContent="Audit logs unavailable.";}
 }
-function logout(){localStorage.removeItem("soc_api_key");localStorage.removeItem("soc_user");window.location.href="public.html";}
+async function logout(){
+ const token=sessionStorage.getItem("soc_api_key");
+ if(token){
+  try{
+   const r=await fetch(API_BASE+"/api/auth/logout",{method:"POST",headers:{"X-API-Key":token}});
+   if(!r.ok&&r.status!==401)throw new Error("Logout failed");
+  }catch(e){
+   document.getElementById("notice").textContent="Server logout could not be confirmed. Reconnect and try again.";
+   return;
+  }
+ }
+ clearSession();
+ window.location.href="public.html";
+}
+function clearSession(){
+ sessionStorage.removeItem("soc_api_key");
+ sessionStorage.removeItem("soc_user");
+ localStorage.removeItem("soc_api_key");
+ localStorage.removeItem("soc_user");
+ window.socRole=null;
+}
 
 async function loadLive(){
  if(!API_BASE){renderAgents();renderIncidents([]);return;}
@@ -487,7 +508,7 @@ async function loadLive(){
   const headers={...API_HEADERS()};
   if(!headers["X-API-Key"])throw new Error("Authentication required");
   const [a,i,m]=await Promise.all([fetch(base+"/api/agents",{headers}),fetch(base+"/api/incidents",{headers}),fetch(base+"/api/metrics",{headers})]);
-  if(a.status===401||i.status===401||m.status===401){updateAuthStatus(false);throw new Error("Authentication required");}
+  if(a.status===401||i.status===401||m.status===401){clearSession();location.href="public.html?auth=1";return;}
   if(!a.ok||!i.ok||!m.ok)throw new Error("API unavailable");
   updateAuthStatus(true);
   const agentsData=await a.json(), incidentsData=await i.json(), metricsData=await m.json();
@@ -500,6 +521,8 @@ async function loadLive(){
   document.getElementById("notice").textContent="Connected to FastAPI SOC backend.";
  }catch(e){renderAgents();renderIncidents([]);document.getElementById("notice").textContent=e.message==="Authentication required"?"API key rejected or missing. Enter a valid key.":"API unavailable, demo mode active.";updateAuthStatus(false);}
 }
+localStorage.removeItem("soc_api_key");
+localStorage.removeItem("soc_user");
 loadLive();
 loadMe();
 setInterval(()=>{if(window.socRole==="admin")loadPublicMonitor();},10000);
