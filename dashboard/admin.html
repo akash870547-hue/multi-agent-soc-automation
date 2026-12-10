@@ -4,8 +4,8 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>0x8Acure | Security Operations Console</title>
-<script src="https://cdn.tailwindcss.com"></script>
-<link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link href="https://fonts.googleapis.com/css2?family=Pacifico&display=swap" rel="stylesheet">
+<script>if(location.pathname!=="/console"){location.replace("https://multi-agent-soc-api.onrender.com/auth");}</script>
+<link rel="stylesheet" href="/console.css">
 <style>
 body{transition:background-color .2s ease,color .2s ease}
 body.theme-light{background:#f8fafc!important;color:#0f172a!important}
@@ -42,7 +42,7 @@ body.theme-graphite header{background:rgba(17,17,17,.96)!important}
 <body class="min-h-screen bg-slate-950 text-slate-100">
 <header class="border-b border-slate-800 bg-slate-950/95">
 <div class="mx-auto flex max-w-7xl items-center justify-between px-6 py-5">
-<a href="./public.html" class="flex items-center gap-3 no-underline" aria-label="0x8Acure">
+<a href="https://akash870547-hue.github.io/multi-agent-soc-automation/" class="flex items-center gap-3 no-underline" aria-label="0x8Acure">
   <div class="logo-wordmark" aria-label="0x8Acure">0x8Acure</div>
   <div>
     <div class="text-xs text-slate-400">AI-assisted Security Operations Center</div>
@@ -52,7 +52,12 @@ body.theme-graphite header{background:rgba(17,17,17,.96)!important}
 </div></header>
 <main class="mx-auto max-w-7xl px-6 py-8">
 <section class="mb-8"><h1 id="consoleTitle" class="text-3xl font-bold">0x8Acure Security Operations Console</h1><p id="consoleSubtitle" class="mt-2 max-w-3xl text-slate-400">Operational console for the 0x8Acure multi-agent SOC research implementation and incident-response platform.</p></section>
-<section id="analystWorkspace">
+<section class="mb-6 rounded-xl border border-slate-800 bg-slate-900 p-5" id="accountSecurity">
+<div class="flex flex-wrap items-center justify-between gap-3"><div><h2 class="text-lg font-semibold">Account security</h2><p id="accountIdentity" class="text-sm text-slate-400">Validating session…</p></div><button onclick="logout()" class="rounded border border-slate-700 px-3 py-2">Sign out</button></div>
+<p id="notice" role="status" class="mt-3 text-sm text-slate-400"></p>
+<div class="mt-4 grid gap-5 lg:grid-cols-2"><div><h3 class="font-semibold">Active sessions</h3><div id="activeSessions" class="mt-2 space-y-2 text-sm"></div><button onclick="loadSecurity()" class="mt-2 rounded border border-slate-700 px-3 py-1 text-xs">Refresh</button></div>
+<div><h3 class="font-semibold">Authenticator MFA</h3><p id="mfaStatus" class="mt-2 text-sm text-slate-400">Loading…</p><form id="mfaForm" class="mt-2 space-y-2 hidden" onsubmit="manageMfa(event)"><label for="mfaPassword" class="block text-xs">Confirm password</label><input id="mfaPassword" type="password" autocomplete="current-password" required maxlength="256" class="w-full rounded border border-slate-700 bg-slate-950 p-2"><div id="mfaConfirm" class="hidden"><p class="text-xs">Enter this secret manually into your authenticator. Keep it private.</p><code id="mfaSecret" class="block break-all py-2"></code><label for="mfaOtp" class="block text-xs">Six-digit code</label><input id="mfaOtp" inputmode="numeric" pattern="[0-9]{6}" maxlength="6" autocomplete="one-time-code" class="w-full rounded border border-slate-700 bg-slate-950 p-2"></div><button id="mfaSubmit" class="rounded bg-sky-500 px-3 py-2 text-sm text-slate-950">Set up MFA</button></form></div></div></section>
+<section id="analystWorkspace" class="hidden">
 <section class="grid gap-4 sm:grid-cols-2 lg:grid-cols-6">
 <div class="rounded-xl border border-slate-800 bg-slate-900 p-5"><div class="text-sm text-slate-400">Active Alerts</div><div id="m-active" class="mt-2 text-3xl font-bold">0</div></div><div class="rounded-xl border border-slate-800 bg-slate-900 p-5"><div class="text-sm text-slate-400">Critical</div><div id="m-critical" class="mt-2 text-3xl font-bold">0</div></div><div class="rounded-xl border border-slate-800 bg-slate-900 p-5"><div class="text-sm text-slate-400">Investigating</div><div id="m-investigating" class="mt-2 text-3xl font-bold">0</div></div><div class="rounded-xl border border-slate-800 bg-slate-900 p-5"><div class="text-sm text-slate-400">Resolved</div><div id="m-resolved" class="mt-2 text-3xl font-bold">0</div></div><div class="rounded-xl border border-slate-800 bg-slate-900 p-5"><div class="text-sm text-slate-400">Avg MTTD</div><div id="m-mttd" class="mt-2 text-2xl font-bold">N/A</div></div><div class="rounded-xl border border-slate-800 bg-slate-900 p-5"><div class="text-sm text-slate-400">Avg MTTR</div><div id="m-mttr" class="mt-2 text-2xl font-bold">N/A</div></div>
 </section>
@@ -71,7 +76,7 @@ body.theme-graphite header{background:rgba(17,17,17,.96)!important}
 </div></div>
 <div class="rounded-xl border border-slate-800 bg-slate-900 p-6"><div class="flex items-center justify-between"><h2 class="text-lg font-semibold">Account Session</h2><div class="flex items-center gap-2"><span id="authStatus" class="rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 text-xs text-emerald-400">Authenticated</span><button onclick="logout()" class="rounded-lg border border-slate-700 px-3 py-1 text-xs hover:bg-slate-800">Logout</button></div></div>
 <div class="mt-3 rounded-lg border border-slate-800 bg-slate-950 p-3"><div class="text-xs text-slate-500">Signed in as</div><div id="sessionUser" class="mt-1 font-medium">Loading...</div></div>
-<div class="mt-4 space-y-3"><input id="message" class="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 text-sm" value="SQL injection detected from 198.51.100.10"><div class="grid gap-3 sm:grid-cols-2"><input id="sourceIp" class="rounded-lg border border-slate-700 bg-slate-950 p-3 text-sm" value="198.51.100.10"><input id="destIp" class="rounded-lg border border-slate-700 bg-slate-950 p-3 text-sm" value="10.0.0.20"></div><button onclick="ingest()" class="w-full rounded-lg border border-slate-700 bg-slate-800 p-3 text-sm font-semibold hover:bg-slate-700">Ingest Event</button><p id="notice" class="text-xs text-slate-500"></p></div></div>
+<div class="mt-4 space-y-3"><input id="message" class="w-full rounded-lg border border-slate-700 bg-slate-950 p-3 text-sm" value="SQL injection detected from 198.51.100.10"><div class="grid gap-3 sm:grid-cols-2"><input id="sourceIp" class="rounded-lg border border-slate-700 bg-slate-950 p-3 text-sm" value="198.51.100.10"><input id="destIp" class="rounded-lg border border-slate-700 bg-slate-950 p-3 text-sm" value="10.0.0.20"></div><button onclick="ingest()" class="w-full rounded-lg border border-slate-700 bg-slate-800 p-3 text-sm font-semibold hover:bg-slate-700">Ingest Event</button></div></div>
 </section>
 
 <section class="mt-6 grid gap-6 lg:grid-cols-3">
@@ -140,7 +145,7 @@ body.theme-graphite header{background:rgba(17,17,17,.96)!important}
       <h2 class="mt-1 text-2xl font-bold">0x8Acure Website Activity Center</h2>
       <p class="mt-1 max-w-3xl text-xs leading-5 text-slate-500">Private visibility into public website visitors, page activity, demo runs, MITRE browsing and other public interactions. Available only to Admin accounts.</p>
     </div>
-    <button onclick="loadPublicMonitor();loadPublicActivity();" class="rounded-lg border border-slate-700 px-3 py-2 text-xs hover:bg-slate-800">Refresh activity</button>
+    <button onclick="loadPublicMonitor();" class="rounded-lg border border-slate-700 px-3 py-2 text-xs hover:bg-slate-800">Refresh activity</button>
   </div>
   <div class="mt-5 grid gap-3 sm:grid-cols-4">
     <div class="rounded-xl bg-slate-950 p-4"><div class="text-[10px] uppercase tracking-[0.16em] text-slate-500">Active now</div><div id="pubActive" class="mt-1 text-2xl font-bold text-emerald-400">0</div></div>
@@ -155,12 +160,13 @@ body.theme-graphite header{background:rgba(17,17,17,.96)!important}
 </section>
 
 
+<section id="userManager" class="mt-6 hidden rounded-xl border border-slate-800 bg-slate-900 p-5"><h2 class="text-lg font-semibold">Account administration</h2><p class="text-sm text-slate-400">Approve requests, provision role-specific accounts and revoke access.</p><div class="mt-3 flex flex-wrap gap-2"><input id="userName" placeholder="Username (optional)" class="rounded border border-slate-700 bg-slate-950 p-2"><select id="userRole" class="rounded border border-slate-700 bg-slate-950 p-2"><option value="analyst">Analyst</option><option value="responder">Responder</option><option value="admin">Admin</option></select><button onclick="generateUser()" class="rounded bg-sky-500 px-3 py-2 text-slate-950">Create account</button><button onclick="loadUsers()" class="rounded border border-slate-700 px-3">Refresh</button></div><div id="userList" class="mt-3 space-y-2"></div><div id="newCredentials" class="mt-3 hidden rounded border border-amber-500/30 p-3"><p class="text-xs text-amber-300">Shown once. Share securely.</p><pre id="newCredentialsValue" class="whitespace-pre-wrap break-all"></pre><button onclick="document.getElementById('newCredentialsValue').textContent='';document.getElementById('newCredentials').classList.add('hidden')">Dismiss</button></div></section>
+<section id="keyManager" class="mt-6 hidden rounded-xl border border-slate-800 bg-slate-900 p-5"><h2 class="text-lg font-semibold">Integration API keys</h2><div class="mt-3 flex flex-wrap gap-2"><input id="keyName" placeholder="Key name" class="rounded border border-slate-700 bg-slate-950 p-2"><select id="keyRole" class="rounded border border-slate-700 bg-slate-950 p-2"><option value="analyst">Analyst</option><option value="responder">Responder</option><option value="admin">Admin</option></select><button onclick="createKey()" class="rounded bg-sky-500 px-3 py-2 text-slate-950">Create key</button></div><div id="keyList" class="mt-3 space-y-2"></div><div id="newKey" class="mt-3 hidden"><pre id="newKeyValue" class="whitespace-pre-wrap break-all"></pre><button onclick="document.getElementById('newKeyValue').textContent='';document.getElementById('newKey').classList.add('hidden')">Dismiss</button></div></section>
 <footer class="mt-8 border-t border-slate-800 pt-5 text-sm text-slate-500">Authenticated security operations console.</footer>
 </main>
 <script>
-const params=new URLSearchParams(location.search);
-const API_BASE=(params.get("api") || "https://multi-agent-soc-api.onrender.com").replace(/\/$/,"");
-const API_HEADERS=()=>{const key=sessionStorage.getItem("soc_api_key") || "";return key?{"X-API-Key":key}:{};};
+const API_BASE=location.origin;
+const API_HEADERS=()=>({});
 function setAdminTheme(theme){
  document.body.classList.remove("theme-slate","theme-light","theme-hacker","theme-kali","theme-graphite");
  if(theme!=="slate")document.body.classList.add("theme-"+theme);
@@ -170,7 +176,7 @@ function setAdminTheme(theme){
 setAdminTheme(localStorage.getItem("soc_admin_theme")||"slate");
 
 function updateAuthStatus(ok=null){
- const el=document.getElementById("authStatus"), key=sessionStorage.getItem("soc_api_key")||"";
+ const el=document.getElementById("authStatus"), key=ok===true;
  el.textContent=!key?"Not configured":ok===true?"Authenticated":"Key saved";
  el.className="rounded-full border px-3 py-1 text-xs "+(!key?"border-slate-700 text-slate-400":ok===true?"border-emerald-500/30 bg-emerald-500/10 text-emerald-400":"border-amber-500/30 bg-amber-500/10 text-amber-400");
 }
@@ -182,7 +188,7 @@ const demoAgents=[
 function esc(s){return String(s).replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
 function renderAgents(a=demoAgents){document.getElementById("agents").innerHTML=a.map(x=>`<div class="flex justify-between"><span>${esc(x.name)}</span><span class="text-emerald-400">● ${esc(x.status)}</span></div>`).join("")}
 function renderIncidents(list){
- document.getElementById("incidents").innerHTML=list.length?list.slice().reverse().map((x,i)=>`<button onclick="showIncident('${esc(x.incident_id)}')" class="flex w-full items-center justify-between rounded-lg border border-slate-800 bg-slate-950 p-4 text-left hover:border-slate-600"><div><div class="font-medium">${esc(x.alert.title)}</div><div class="text-xs text-slate-500">${esc((x.iocs?.ipv4||[]).join(", "))}</div></div><span class="rounded-full bg-red-500/10 px-3 py-1 text-xs text-red-400">${esc(x.alert.severity.toUpperCase())}</span></button>`).join(""):'<div class="rounded-lg border border-dashed border-slate-800 p-8 text-center text-sm text-slate-500">No incidents yet. Use Simulate Attack.</div>';
+ document.getElementById("incidents").innerHTML=list.length?list.slice().reverse().map((x,i)=>`<button data-incident="${esc(x.incident_id)}" onclick="showIncident(this.dataset.incident)" class="flex w-full items-center justify-between rounded-lg border border-slate-800 bg-slate-950 p-4 text-left hover:border-slate-600"><div><div class="font-medium">${esc(x.alert.title)}</div><div class="text-xs text-slate-500">${esc((x.iocs?.ipv4||[]).join(", "))}</div></div><span class="rounded-full bg-red-500/10 px-3 py-1 text-xs text-red-400">${esc(x.alert.severity.toUpperCase())}</span></button>`).join(""):'<div class="rounded-lg border border-dashed border-slate-800 p-8 text-center text-sm text-slate-500">No incidents yet. Use Simulate Attack.</div>';
  document.getElementById("m-active").textContent=list.filter(x=>x.status==="open").length;
  document.getElementById("m-critical").textContent=list.filter(x=>x.alert.severity==="critical").length;
  document.getElementById("m-investigating").textContent=list.filter(x=>x.status==="investigating").length;
@@ -242,7 +248,7 @@ async function ingest(){
  const message=document.getElementById("message").value,sourceIp=document.getElementById("sourceIp").value,destIp=document.getElementById("destIp").value;
  const event={event_id:"EVT-"+Date.now(),source:"dashboard",event_type:"security_event",source_ip:sourceIp,destination_ip:destIp,message};
  if(!API_BASE){document.getElementById("notice").textContent="Production API is not configured.";return;}
- if(!sessionStorage.getItem("soc_api_key")){document.getElementById("notice").textContent="Connect with a valid API key first.";return;}
+
  try{
   const r=await fetch(API_BASE+"/api/events",{method:"POST",headers:{"Content-Type":"application/json",...API_HEADERS()},body:JSON.stringify(event)});
   const body=await r.json().catch(()=>({}));
@@ -259,14 +265,15 @@ function simulate(){document.getElementById("message").value="SQL injection dete
 
 async function loadMe(){
  if(!API_BASE)return;
- const token=sessionStorage.getItem("soc_api_key");
- if(!token){location.href="public.html?auth=1";return;}
+
  try{
   const r=await fetch(API_BASE+"/api/me",{headers:{...API_HEADERS()}});
-  if(r.status===401||r.status===403){clearSession();location.href="public.html?auth=1";return;}
+  if(r.status===401||r.status===403){clearSession();location.replace("/auth");return;}
   if(!r.ok)throw new Error("Session validation unavailable");
   const d=await r.json(); updateAuthStatus(true);
   window.socRole=d.role||"unknown";
+  document.getElementById("accountIdentity").textContent=(d.actor||"user")+" • "+(d.role||"unknown").toUpperCase();
+  loadSecurity();
   document.getElementById("sessionUser").textContent=(d.actor||"user")+" • "+(d.role||"unknown").toUpperCase();
   document.getElementById("roleBadge").textContent=(d.role||"unknown").toUpperCase()+" • "+d.actor;
   const set=(id,v)=>{document.getElementById(id).textContent=v?"YES":"NO";document.getElementById(id).className=v?"text-emerald-400":"text-slate-600";};
@@ -284,7 +291,8 @@ async function loadMe(){
   if(addBtn)addBtn.disabled=isAdmin||!d.permissions.website_monitor;
   if(isAdmin){
     loadPublicMonitor();
-    loadPublicActivity();
+    document.getElementById("userManager").classList.remove("hidden");
+    loadUsers();loadKeys();
   }else{
     loadMonitorTargets();
   }
@@ -422,9 +430,10 @@ async function loadUsers(){
   d.forEach(function(x){
    const row=document.createElement('div');row.className='rounded border border-slate-800 p-3 text-xs';
    const wrap=document.createElement('div');wrap.className='flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between';
-   const left=document.createElement('div');left.innerHTML='<div class="font-semibold">'+esc(x.username)+'</div><div class="mt-1 text-slate-500">'+esc(x.role.toUpperCase())+' • '+(x.revoked_at?'REVOKED':'ACTIVE')+'</div>';
+   const left=document.createElement('div');left.innerHTML='<div class="font-semibold">'+esc(x.username)+'</div><div class="mt-1 text-slate-500">'+esc(x.role.toUpperCase())+' • '+(x.revoked_at?'REVOKED':x.approved?'ACTIVE':'PENDING APPROVAL')+(x.mfa_enabled?' • MFA':'')+'</div>';
    const right=document.createElement('div');right.className='flex flex-wrap gap-2';
    if(!x.revoked_at){
+    if(!x.approved){const approve=document.createElement("button");approve.textContent="Approve";approve.className="rounded border border-emerald-500 px-2 py-1 text-emerald-400";approve.onclick=async()=>{try{await accountRequest("/api/auth/users/"+encodeURIComponent(x.user_id)+"/approve",{method:"POST"});loadUsers()}catch(e){document.getElementById("notice").textContent=e.message}};right.appendChild(approve)}
     const reset=document.createElement('button');reset.className='rounded border border-amber-500/30 px-2 py-1 text-amber-300';reset.textContent='Reset password';reset.onclick=function(){issueResetToken(x.user_id)};right.appendChild(reset);
     const revoke=document.createElement('button');revoke.className='rounded border border-red-500/30 px-2 py-1 text-red-300';revoke.textContent='Revoke';revoke.onclick=function(){revokeUser(x.user_id)};right.appendChild(revoke);
    }
@@ -479,26 +488,35 @@ async function loadAuditLogs(){
   document.getElementById("auditLogs").innerHTML=rows.length?`<table class="w-full text-left"><thead class="text-slate-500"><tr><th class="p-2">Time</th><th class="p-2">Action</th><th class="p-2">Resource</th><th class="p-2">Actor</th></tr></thead><tbody>${rows.map(x=>`<tr class="border-t border-slate-800"><td class="p-2">${esc(new Date(x.created_at).toLocaleString())}</td><td class="p-2">${esc(x.action)}</td><td class="p-2">${esc(x.resource_id||"-")}</td><td class="p-2">${esc(x.actor)}</td></tr>`).join("")}</tbody></table>`:'<div class="text-slate-500">No audit entries yet.</div>';
  }catch(e){document.getElementById("auditLogs").textContent="Audit logs unavailable.";}
 }
+async function accountRequest(path,options={}){
+ const r=await fetch(path,{...options,headers:{"Content-Type":"application/json",...(options.headers||{})}}),d=await r.json().catch(()=>({}));
+ if(!r.ok)throw Error(typeof d.detail==="string"?d.detail:"Request failed");
+ return d;
+}
 async function logout(){
- const token=sessionStorage.getItem("soc_api_key");
- if(token){
-  try{
-   const r=await fetch(API_BASE+"/api/auth/logout",{method:"POST",headers:{"X-API-Key":token}});
-   if(!r.ok&&r.status!==401)throw new Error("Logout failed");
-  }catch(e){
-   document.getElementById("notice").textContent="Server logout could not be confirmed. Reconnect and try again.";
-   return;
-  }
- }
- clearSession();
- window.location.href="public.html";
+ try{await accountRequest("/api/auth/browser-logout",{method:"POST"});clearSession();location.replace("/auth");}
+ catch(e){document.getElementById("notice").textContent="Logout not confirmed. Reconnect and try again.";}
 }
 function clearSession(){
- sessionStorage.removeItem("soc_api_key");
- sessionStorage.removeItem("soc_user");
- localStorage.removeItem("soc_api_key");
- localStorage.removeItem("soc_user");
- window.socRole=null;
+ sessionStorage.removeItem("soc_api_key");sessionStorage.removeItem("soc_user");
+ localStorage.removeItem("soc_api_key");localStorage.removeItem("soc_user");window.socRole=null;
+}
+let mfaPending=false;
+async function loadSecurity(){
+ try{
+  const [rows,mfa]=await Promise.all([accountRequest("/api/auth/sessions"),accountRequest("/api/auth/mfa")]);
+  const box=document.getElementById("activeSessions");box.replaceChildren();
+  for(const row of rows){const item=document.createElement("div");item.className="rounded border border-slate-700 p-2";const label=document.createElement("span");label.textContent=(row.current?"Current session":"Other session")+" · expires "+new Date(row.expires_at).toLocaleString();item.appendChild(label);const btn=document.createElement("button");btn.textContent="Revoke";btn.className="ml-2 text-red-400";btn.onclick=async()=>{try{await accountRequest("/api/auth/sessions/"+encodeURIComponent(row.session_id),{method:"DELETE"});if(row.current){await logout()}else{loadSecurity()}}catch(e){document.getElementById("notice").textContent=e.message}};item.appendChild(btn);box.appendChild(item)}
+  document.getElementById("mfaStatus").textContent=mfa.enabled?"Enabled. Your password and authenticator code are required at sign-in.":"Not enabled. Add an authenticator for stronger account protection.";
+  document.getElementById("mfaForm").classList.toggle("hidden",mfa.enabled);
+ }catch(e){document.getElementById("notice").textContent=e.message}
+}
+async function manageMfa(event){
+ event.preventDefault();const password=document.getElementById("mfaPassword"),otp=document.getElementById("mfaOtp"),submit=document.getElementById("mfaSubmit");submit.disabled=true;
+ try{const d=await accountRequest("/api/auth/mfa/"+(mfaPending?"confirm":"setup"),{method:"POST",body:JSON.stringify({password:password.value,otp:otp.value||null})});password.value="";
+ if(mfaPending){document.getElementById("mfaSecret").textContent="";await logout();return}
+ mfaPending=true;document.getElementById("mfaSecret").textContent=d.secret;document.getElementById("mfaConfirm").classList.remove("hidden");otp.required=true;submit.textContent="Confirm and sign in again";
+ }catch(e){document.getElementById("notice").textContent=e.message}finally{submit.disabled=false}
 }
 
 async function loadLive(){
@@ -506,9 +524,9 @@ async function loadLive(){
  try{
   const base=API_BASE.replace(/\/$/,"");
   const headers={...API_HEADERS()};
-  if(!headers["X-API-Key"])throw new Error("Authentication required");
+
   const [a,i,m]=await Promise.all([fetch(base+"/api/agents",{headers}),fetch(base+"/api/incidents",{headers}),fetch(base+"/api/metrics",{headers})]);
-  if(a.status===401||i.status===401||m.status===401){clearSession();location.href="public.html?auth=1";return;}
+  if(a.status===401||i.status===401||m.status===401){clearSession();location.replace("/auth");return;}
   if(!a.ok||!i.ok||!m.ok)throw new Error("API unavailable");
   updateAuthStatus(true);
   const agentsData=await a.json(), incidentsData=await i.json(), metricsData=await m.json();
@@ -521,10 +539,9 @@ async function loadLive(){
   document.getElementById("notice").textContent="Connected to FastAPI SOC backend.";
  }catch(e){renderAgents();renderIncidents([]);document.getElementById("notice").textContent=e.message==="Authentication required"?"API key rejected or missing. Enter a valid key.":"API unavailable, demo mode active.";updateAuthStatus(false);}
 }
-localStorage.removeItem("soc_api_key");
-localStorage.removeItem("soc_user");
-loadLive();
+clearSession();
 loadMe();
+loadLive();
 setInterval(()=>{if(window.socRole==="admin")loadPublicMonitor();},10000);
 </script>
 </body></html>
