@@ -452,8 +452,11 @@ async function submitAuth(event){
   const r=await fetch(API_BASE+'/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({username,password})});
   const d=await r.json().catch(()=>({}));
   if(!r.ok)throw new Error(d.detail||('Login failed: API '+r.status));
-  localStorage.setItem('soc_api_key',d.session_token);
-  localStorage.setItem('soc_user',d.username+'|'+d.role);
+  if(!d.session_token || !d.session_token.startsWith('soc_session_'))throw new Error('Invalid session response');
+  localStorage.removeItem('soc_api_key');
+  localStorage.removeItem('soc_user');
+  sessionStorage.setItem('soc_api_key',d.session_token);
+  sessionStorage.setItem('soc_user',d.username+'|'+d.role);
   closeAuth();
   window.location.href='admin.html';
  }catch(e){
