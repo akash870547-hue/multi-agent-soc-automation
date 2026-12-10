@@ -127,6 +127,12 @@ The public attack simulator uses synthetic, non-executing scenarios mapped to MI
 `?api=http://localhost:8000`
 
 
+### Account session security
+
+Browser sign-in issues a hashed-at-rest server-side session token with an eight-hour absolute lifetime by default (`SOC_SESSION_TTL_SECONDS=28800`). The console stores the token in tab-scoped session storage and calls `POST /api/auth/logout` to revoke it. Old persistent browser credentials are removed; users must sign in again. Existing server sessions older than the configured lifetime are rejected. Machine API keys are not affected by session expiry.
+
+Hosted deployments must set `SOC_ALLOW_LOCAL_AUTH=false` (included in the Render blueprint); Render also defaults to fail-closed behavior. Unauthenticated local development is available only when local auth is enabled and no environment API keys are set. Login and password-reset attempts are rate-limited per client IP (10 and 5 per five minutes respectively), using an in-process limiter. This is not distributed abuse protection. Session storage reduces persistence but remains accessible to JavaScript; a same-origin HttpOnly cookie design and stronger tenant isolation are future work.
+
 ### SOC roles and website monitoring
 
 The dashboard exposes role-aware controls through `GET /api/me`:
