@@ -237,7 +237,7 @@
       <button onclick="resetDemo()" class="rounded-xl border border-slate-700 px-4 py-3 text-sm hover:bg-slate-800">Reset</button>
     </div>
   </div>
-  <div class="mt-5 grid gap-3 sm:grid-cols-4">
+  <div class="mt-5 grid gap-3 sm:grid-cols-3">
     <div class="rounded-xl bg-slate-950 p-4"><div class="text-[10px] uppercase tracking-[0.16em] text-slate-500">Scenario</div><div id="demoAttack" class="mt-1 font-semibold">-</div></div>
     <div class="rounded-xl bg-slate-950 p-4"><div class="text-[10px] uppercase tracking-[0.16em] text-slate-500">MITRE</div><div id="demoMitre" class="mt-1 font-semibold">-</div></div>
     <div class="rounded-xl bg-slate-950 p-4"><div class="text-[10px] uppercase tracking-[0.16em] text-slate-500">Status</div><div id="demoStatus" class="mt-1 font-semibold">Ready</div></div>
@@ -324,7 +324,6 @@
 <script>
 const API_BASE="https://multi-agent-soc-api.onrender.com";
 const VISITOR_KEY="soc_public_visitor_id";
-const NAME_KEY="soc_public_participant_name";
 let VISITOR_ID="";
 try{VISITOR_ID=localStorage.getItem(VISITOR_KEY)||("pub_"+(crypto.randomUUID?.()||Date.now().toString(36)));
 localStorage.setItem(VISITOR_KEY,VISITOR_ID);}catch(e){VISITOR_ID="pub_"+Date.now().toString(36);}
@@ -692,6 +691,9 @@ function simulateMitre(id){
 
 setPublicTheme(localStorage.getItem("soc_public_theme")||"dark");
 unlockPublic();
+// Anonymous sessions must emit the initial view without a participant form.
+// Do not collect the referrer or introduce any new telemetry fields.
+logPublic("page_view");
 updateSummary();
 renderTimeline();
 loadMitreLibrary();
