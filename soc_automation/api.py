@@ -1052,6 +1052,157 @@ def logout(x_api_key: str | None = Header(default=None)):
     return {"logged_out": True}
 
 
+def browser_origin(request: Request) -> str:
+    return os.getenv("SOC_BROWSER_ORIGIN", str(request.base_url).rstrip("/"))
+
+
+def check_browser_origin(request: Request):
+    if request.headers.get("origin") != browser_origin(request):
+        raise HTTPException(status_code=403, detail="Invalid request origin")
+
+
+@app.middleware("http")
+async def browser_session(request: Request, call_next):
+    # Explicit integration credentials take precedence; cookies are same-origin only.
+    if request.url.path.startswith("/api/") and not request.headers.get("x-api-key"):
+        token = request.cookies.get(COOKIE_NAME)
+        if token:
+            if request.method not in {"GET", "HEAD", "OPTIONS"} and request.headers.get("origin") != browser_origin(request):
+                return JSONResponse({"detail": "Invalid request origin"}, status_code=403)
+            request.scope["headers"] = list(request.scope["headers"]) + [(b"x-api-key", token.encode("ascii", errors="ignore"))]
+    response = await call_next(request)
+    if request.url.path.startswith("/api/auth/") or request.url.path in {"/api/me", "/auth", "/console"}:
+        response.headers["Cache-Control"] = "no-store"
+    return response
+
+
+@app.get("/auth", include_in_schema=False)
+def browser_auth_page():
+    return FileResponse(DASHBOARD_DIR / "auth.html", headers={"Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY"})
+
+
+@app.get("/console", include_in_schema=False)
+def browser_console(request: Request):
+    try:
+        authenticate(request.cookies.get(COOKIE_NAME) or "missing")
+    except HTTPException:
+        return RedirectResponse("/auth", status_code=303)
+    return FileResponse(DASHBOARD_DIR / "admin.html", headers={"Referrer-Policy": "no-referrer", "X-Frame-Options": "DENY"})
+
+
+@app.post("/api/auth/browser-login")
+def browser_login(payload: LoginRequest, request: Request, response: Response):
+    check_browser_origin(request)
+    result = login(payload, request)
+    response.set_cookie(COOKIE_NAME, result.pop("session_token"), max_age=SESSION_TTL_SECONDS,
+                        secure=True, httponly=True, samesite="strict", path="/")
+    return result
+
+
+@app.post("/api/auth/browser-logout")
+def browser_logout(request: Request, response: Response):
+    check_browser_origin(request)
+    token = request.cookies.get(COOKIE_NAME)
+    if token:
+        try:
+            logout(token)
+        except HTTPException as exc:
+            if exc.status_code != 401:
+                raise
+    response.delete_cookie(COOKIE_NAME, path="/", secure=True, httponly=True, samesite="strict")
+    return {"logged_out": True}
+
+
+def session_account(token):
+    if not token or not token.startswith("soc_session_"):
+        raise HTTPException(status_code=401, detail="Account session required")
+    actor, _ = authenticate(token)
+    with db() as connection:
+        row = connection.execute("SELECT key_id FROM api_keys WHERE key_hash=? AND revoked_at IS NULL",
+                                 (hash_api_key(token),)).fetchone()
+        user = connection.execute("SELECT * FROM users WHERE username=?", (actor,)).fetchone()
+    if not row or not row["key_id"].startswith("sess_") or not user:
+        raise HTTPException(status_code=401, detail="Account session required")
+    return user, row["key_id"]
+
+
+@app.get("/api/auth/sessions")
+def list_sessions(x_api_key: str | None = Header(default=None)):
+    user, current = session_account(x_api_key)
+    with db() as connection:
+        rows = connection.execute("SELECT key_id,created_at FROM api_keys WHERE name=? AND revoked_at IS NULL AND key_id LIKE 'sess_%'",
+                                  ("session:" + user["username"],)).fetchall()
+    return [{"session_id": row["key_id"], "created_at": row["created_at"],
+             "expires_at": session_expiry(row["created_at"]).isoformat(), "current": row["key_id"] == current}
+            for row in rows if session_expiry(row["created_at"]) > datetime.now(timezone.utc)]
+
+
+@app.delete("/api/auth/sessions/{session_id}")
+def revoke_session(session_id: str, x_api_key: str | None = Header(default=None)):
+    user, _ = session_account(x_api_key)
+    with db() as connection:
+        result = connection.execute("UPDATE api_keys SET revoked_at=? WHERE key_id=? AND name=? AND key_id LIKE 'sess_%' AND revoked_at IS NULL",
+                                    (iso_now(), session_id, "session:" + user["username"]))
+        if result.rowcount != 1:
+            raise HTTPException(status_code=404, detail="Session not found")
+    audit("revoke_session", session_id, user["username"])
+    return {"revoked": True}
+
+
+@app.get("/api/auth/mfa")
+def mfa_status(x_api_key: str | None = Header(default=None)):
+    user, _ = session_account(x_api_key)
+    return {"enabled": bool(user["mfa_secret"])}
+
+
+@app.post("/api/auth/mfa/setup")
+def mfa_setup(payload: MFARequest, x_api_key: str | None = Header(default=None)):
+    user, _ = session_account(x_api_key)
+    auth_rate_limit("mfa:" + user["user_id"], 5, 300)
+    if len(payload.password) > 256 or not verify_password(payload.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    if user["mfa_secret"]:
+        raise HTTPException(status_code=409, detail="MFA is already enabled")
+    secret = pyotp.random_base32()
+    encrypted = mfa_cipher().encrypt(secret.encode()).decode()
+    with db() as connection:
+        result = connection.execute("UPDATE users SET mfa_pending=? WHERE user_id=? AND mfa_secret IS NULL AND password_hash=? AND revoked_at IS NULL AND approved=1",
+                                    (encrypted, user["user_id"], user["password_hash"]))
+        if result.rowcount != 1:
+            raise HTTPException(status_code=409, detail="Account changed; sign in again")
+    return {"secret": secret, "uri": pyotp.TOTP(secret).provisioning_uri(name=user["username"], issuer_name="0x8Acure")}
+
+
+@app.post("/api/auth/mfa/confirm")
+def mfa_confirm(payload: MFARequest, x_api_key: str | None = Header(default=None)):
+    user, _ = session_account(x_api_key)
+    auth_rate_limit("mfa:" + user["user_id"], 5, 300)
+    if len(payload.password) > 256 or not verify_password(payload.password, user["password_hash"]):
+        raise HTTPException(status_code=401, detail="Invalid credentials")
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        current = connection.execute("SELECT * FROM users WHERE user_id=?", (user["user_id"],)).fetchone()
+        if not current or current["password_hash"] != user["password_hash"] or current["revoked_at"] or not current["approved"] or current["mfa_secret"] or not current["mfa_pending"]:
+            raise HTTPException(status_code=409, detail="No valid enrollment pending")
+        connection.execute("UPDATE users SET mfa_secret=mfa_pending, mfa_pending=NULL, mfa_last_step=-1 WHERE user_id=?", (user["user_id"],))
+        updated = connection.execute("SELECT * FROM users WHERE user_id=?", (user["user_id"],)).fetchone()
+        consume_totp(connection, updated, payload.otp)
+        connection.execute("UPDATE api_keys SET revoked_at=? WHERE name=? AND key_id LIKE 'sess_%'", (iso_now(), "session:" + user["username"]))
+    audit("enable_mfa", user["user_id"], user["username"])
+    return {"enabled": True, "reauthenticate": True}
+
+
+@app.post("/api/auth/users/{user_id}/approve")
+def approve_user(user_id: str, x_api_key: str | None = Header(default=None)):
+    actor, _ = require_role(x_api_key, {"admin"})
+    with db() as connection:
+        result = connection.execute("UPDATE users SET approved=1 WHERE user_id=? AND approved=0 AND revoked_at IS NULL", (user_id,))
+        if result.rowcount != 1:
+            raise HTTPException(status_code=404, detail="Pending account not found")
+    audit("approve_user", user_id, actor)
+    return {"approved": True}
+
+
 @app.get("/api/auth/users")
 def list_users(x_api_key: str | None = Header(default=None)):
     require_role(x_api_key, {"admin"})
